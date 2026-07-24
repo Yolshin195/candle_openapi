@@ -61,6 +61,7 @@ use candle_transformers::generation::{LogitsProcessor, Sampling};
 use candle_transformers::models::quantized_qwen2::ModelWeights;
 use clap::Parser;
 use futures_core::Stream;
+use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
 use tokenizers::Tokenizer;
@@ -492,19 +493,46 @@ fn load_model(args: &Args) -> Result<ModelState> {
         "Скачиваю/проверяю кеш модели: repo={} file={}",
         args.model_id, args.gguf_file
     );
-    let api = hf_hub::api::sync::Api::new().context("не удалось инициализировать HF Hub API")?;
-    let repo = api.model(args.model_id.clone());
+    
+    // Инициализируем синхронный клиент hf-hub 1.0.0
+    let client = hf_hub::HFClientSync::new().context("не удалось инициализировать HF Hub API")?;
+
+    // Разделяем model_id на owner и name (например, "openai-community/gpt2" -> owner, name)
+    let model_parts: Vec<&str> = args.model_id.splitn(2, '/').collect();
+    let (model_owner, model_name) = if model_parts.len() == 2 {
+        (model_parts[0], model_parts[1])
+    } else {
+        ("", model_parts[0])
+    };
+
+    let repo = client.model(model_owner, model_name);
+    
+    // В hf-hub 1.0 метод скачивания файла называется download_file()
     let gguf_path: PathBuf = repo
-        .get(&args.gguf_file)
+        .download_file()
+        .filename(&args.gguf_file)
+        .send()
         .with_context(|| format!("не удалось скачать {} из {}", args.gguf_file, args.model_id))?;
 
     info!("GGUF файл: {}", gguf_path.display());
 
     info!("Скачиваю tokenizer.json: repo={}", args.tokenizer_id);
-    let tok_repo = api.model(args.tokenizer_id.clone());
+    
+    // Разделяем tokenizer_id аналогичным образом
+    let tok_parts: Vec<&str> = args.tokenizer_id.splitn(2, '/').collect();
+    let (tok_owner, tok_name) = if tok_parts.len() == 2 {
+        (tok_parts[0], tok_parts[1])
+    } else {
+        ("", tok_parts[0])
+    };
+
+    let tok_repo = client.model(tok_owner, tok_name);
     let tokenizer_path = tok_repo
-        .get("tokenizer.json")
+        .download_file()
+        .filename("tokenizer.json")
+        .send()
         .context("не удалось скачать tokenizer.json")?;
+        
     let tokenizer = Tokenizer::from_file(&tokenizer_path)
         .map_err(|e| anyhow!("не удалось загрузить tokenizer: {e}"))?;
 
@@ -964,8 +992,7 @@ fn error_response(status: StatusCode, message: impl Into<String>) -> axum::respo
 }
 
 fn rand_seed() -> u64 {
-    use rand::RngCore;
-    rand::thread_rng().next_u64()
+    rand::rng().random()
 }
 
 /// OpenAI-совместимый Chat Completions endpoint, включая tool/function calling.
