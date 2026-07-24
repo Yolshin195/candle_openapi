@@ -829,6 +829,25 @@ async fn stream_chat_completions(
 // main
 // ============================================================================
 
+use axum::{body::Bytes, http::Request, middleware::{self, Next}, response::Response};
+use std::io::Read;
+
+async fn print_request_body(req: Request<axum::body::Body>, next: Next) -> Response {
+    let (parts, body) = req.into_parts();
+    
+    // Считываем тело
+    let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+    
+    // Логируем тело
+    if let Ok(json_str) = String::from_utf8(bytes.to_vec()) {
+        tracing::info!("DEBUG REQUEST BODY: {}", json_str);
+    }
+
+    // Собираем запрос обратно, чтобы передать дальше
+    let req = Request::from_parts(parts, axum::body::Body::from(bytes));
+    next.run(req).await
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -851,6 +870,7 @@ async fn main() -> Result<()> {
         .route("/health", get(health_handler))
         .route("/v1/models", get(models_handler))
         .route("/v1/chat/completions", post(chat_completions_handler))
+        .layer(middleware::from_fn(print_request_body))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
         .with_state(shared);
