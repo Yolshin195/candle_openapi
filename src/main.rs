@@ -67,6 +67,8 @@ use tokenizers::Tokenizer;
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
+use utoipa::{OpenApi, ToSchema};
+use utoipa_swagger_ui::SwaggerUi;
 
 // ============================================================================
 // CLI
@@ -148,8 +150,9 @@ where
     })
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, ToSchema)]
 struct ChatMessage {
+    /// "system" | "user" | "assistant" | "tool"
     role: String,
     #[serde(default, deserialize_with = "deserialize_content_opt")]
     content: Option<String>,
@@ -171,31 +174,34 @@ struct ChatMessage {
 
 // --- Tool / function calling: определения инструментов во входном запросе ---
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, ToSchema)]
 struct FunctionDef {
     name: String,
     #[serde(default)]
     description: Option<String>,
+    /// JSON Schema, описывающая аргументы функции.
     #[serde(default)]
+    #[schema(value_type = Object)]
     parameters: Option<serde_json::Value>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, ToSchema)]
 struct ToolDef {
     #[serde(rename = "type")]
     #[allow(dead_code)]
+    #[schema(example = "function")]
     tool_type: String, // "function"
     function: FunctionDef,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, ToSchema)]
 struct ToolChoiceFunctionRef {
     name: String,
 }
 
 /// tool_choice может быть строкой ("none" | "auto" | "required")
 /// либо объектом {"type": "function", "function": {"name": "..."}}
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, ToSchema)]
 #[serde(untagged)]
 enum ToolChoice {
     Mode(String),
@@ -209,24 +215,26 @@ enum ToolChoice {
 
 // --- Tool calls: используются и во входных сообщениях (история), и в ответах ---
 
-#[derive(Debug, Deserialize, Serialize, Clone)]
+#[derive(Debug, Deserialize, Serialize, Clone, ToSchema)]
 struct ToolCallFunctionOut {
     name: String,
     /// По спецификации OpenAI это JSON, закодированный как строка.
     arguments: String,
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone)]
+#[derive(Debug, Deserialize, Serialize, Clone, ToSchema)]
 struct ToolCall {
     id: String,
     #[serde(rename = "type")]
+    #[schema(example = "function")]
     call_type: String, // "function"
     function: ToolCallFunctionOut,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, ToSchema)]
 struct ChatCompletionRequest {
     #[serde(default)]
+    #[schema(example = "ghost-coder")]
     model: Option<String>,
     messages: Vec<ChatMessage>,
     #[serde(default)]
@@ -255,6 +263,7 @@ struct ChatCompletionRequest {
     // которые их присылают (агентные SDK), не падали на 400.
     #[serde(default)]
     #[allow(dead_code)]
+    #[schema(value_type = Object)]
     response_format: Option<serde_json::Value>,
     #[serde(default)]
     #[allow(dead_code)]
@@ -285,7 +294,7 @@ impl ChatCompletionRequest {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, ToSchema)]
 struct ChatCompletionResponse {
     id: String,
     object: &'static str,
@@ -296,7 +305,7 @@ struct ChatCompletionResponse {
     system_fingerprint: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, ToSchema)]
 struct ChatChoice {
     index: u32,
     message: ChatMessageOut,
@@ -304,7 +313,7 @@ struct ChatChoice {
 }
 
 /// Отдельная структура для вывода, чтобы не конфликтовать с Deserialize на ChatMessage
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, ToSchema)]
 struct ChatMessageOut {
     role: String,
     /// OpenAI всегда включает ключ "content" (строка либо null), даже когда
@@ -314,32 +323,32 @@ struct ChatMessageOut {
     tool_calls: Option<Vec<ToolCall>>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, ToSchema)]
 struct Usage {
     prompt_tokens: usize,
     completion_tokens: usize,
     total_tokens: usize,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, ToSchema)]
 struct ModelsResponse {
     object: &'static str,
     data: Vec<ModelInfo>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, ToSchema)]
 struct ModelInfo {
     id: String,
     object: &'static str,
     owned_by: &'static str,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, ToSchema)]
 struct ErrorResponse {
     error: ErrorBody,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, ToSchema)]
 struct ErrorBody {
     message: String,
     #[serde(rename = "type")]
@@ -347,7 +356,7 @@ struct ErrorBody {
 }
 
 // Чанк для стримингового ответа (формат text/event-stream, как у OpenAI)
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, ToSchema)]
 struct ChatCompletionChunk {
     id: String,
     object: &'static str,
@@ -356,14 +365,14 @@ struct ChatCompletionChunk {
     choices: Vec<ChunkChoice>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, ToSchema)]
 struct ChunkChoice {
     index: u32,
     delta: ChunkDelta,
     finish_reason: Option<String>,
 }
 
-#[derive(Debug, Serialize, Default)]
+#[derive(Debug, Serialize, Default, ToSchema)]
 struct ChunkDelta {
     #[serde(skip_serializing_if = "Option::is_none")]
     role: Option<String>,
@@ -377,7 +386,7 @@ struct ChunkDelta {
 /// несколько параллельных tool_calls, даже если аргументы каждого из них
 /// отправлены одним куском (что допустимо спецификацией — клиенты обязаны
 /// накапливать по индексу, а не полагаться на посимвольный стриминг).
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, ToSchema)]
 struct ToolCallDelta {
     index: u32,
     id: String,
@@ -907,10 +916,28 @@ fn unix_now() -> u64 {
         .as_secs()
 }
 
+/// Проверка состояния сервера.
+#[utoipa::path(
+    get,
+    path = "/health",
+    tag = "health",
+    responses(
+        (status = 200, description = "Сервер жив и модель загружена", body = serde_json::Value)
+    )
+)]
 async fn health_handler() -> impl IntoResponse {
     Json(serde_json::json!({ "status": "ok" }))
 }
 
+/// Список доступных моделей (OpenAI-совместимый `GET /v1/models`).
+#[utoipa::path(
+    get,
+    path = "/v1/models",
+    tag = "models",
+    responses(
+        (status = 200, description = "Список моделей, обслуживаемых этим сервером", body = ModelsResponse)
+    )
+)]
 async fn models_handler(State(state): State<SharedState>) -> impl IntoResponse {
     let guard = state.lock().unwrap();
     Json(ModelsResponse {
@@ -941,7 +968,22 @@ fn rand_seed() -> u64 {
     rand::thread_rng().next_u64()
 }
 
-/// Не-стримящийся путь: полностью генерируем ответ, затем отдаём JSON.
+/// OpenAI-совместимый Chat Completions endpoint, включая tool/function calling.
+///
+/// Если `"stream": true`, вместо `ChatCompletionResponse` сервер отдаёт
+/// `text/event-stream` из объектов `ChatCompletionChunk`, завершающийся
+/// событием `data: [DONE]` — так же, как в оригинальном OpenAI API.
+#[utoipa::path(
+    post,
+    path = "/v1/chat/completions",
+    tag = "chat",
+    request_body = ChatCompletionRequest,
+    responses(
+        (status = 200, description = "Успешная генерация (JSON при stream=false, SSE-поток ChatCompletionChunk при stream=true)", body = ChatCompletionResponse),
+        (status = 400, description = "Некорректный запрос", body = ErrorResponse),
+        (status = 500, description = "Ошибка генерации / внутренняя ошибка сервера", body = ErrorResponse)
+    )
+)]
 async fn chat_completions_handler(
     State(state): State<SharedState>,
     Json(req): Json<ChatCompletionRequest>,
@@ -1263,6 +1305,54 @@ async fn stream_chat_completions(
 }
 
 // ============================================================================
+// OpenAPI документация
+// ============================================================================
+
+/// Корневой узел OpenAPI-спецификации. Собирается автоматически из
+/// `#[utoipa::path(...)]`-аннотаций на хендлерах и `#[derive(ToSchema)]`
+/// на структурах запроса/ответа. Раздаётся по `/api-docs/openapi.json`,
+/// а Swagger UI — по `/docs`.
+#[derive(OpenApi)]
+#[openapi(
+    info(
+        title = "ghost-llm-server",
+        version = "0.1.0",
+        description = "Локальный OpenAI-совместимый LLM-сервер на Candle (Qwen2.5-Coder) \
+            с поддержкой tool/function calling — для кодинговых агентов и \
+            мульти-агентных систем (AutoGen, CrewAI, LangGraph и т.п.)."
+    ),
+    paths(health_handler, models_handler, chat_completions_handler),
+    components(schemas(
+        ChatCompletionRequest,
+        ChatMessage,
+        FunctionDef,
+        ToolDef,
+        ToolChoice,
+        ToolChoiceFunctionRef,
+        ToolCall,
+        ToolCallFunctionOut,
+        ChatCompletionResponse,
+        ChatChoice,
+        ChatMessageOut,
+        Usage,
+        ModelsResponse,
+        ModelInfo,
+        ErrorResponse,
+        ErrorBody,
+        ChatCompletionChunk,
+        ChunkChoice,
+        ChunkDelta,
+        ToolCallDelta
+    )),
+    tags(
+        (name = "chat", description = "OpenAI-совместимый Chat Completions API, включая tool calling"),
+        (name = "models", description = "Список моделей, обслуживаемых сервером"),
+        (name = "health", description = "Проверка состояния сервера")
+    )
+)]
+struct ApiDoc;
+
+// ============================================================================
 // main
 // ============================================================================
 
@@ -1306,6 +1396,7 @@ async fn main() -> Result<()> {
         .route("/health", get(health_handler))
         .route("/v1/models", get(models_handler))
         .route("/v1/chat/completions", post(chat_completions_handler))
+        .merge(SwaggerUi::new("/docs").url("/api-docs/openapi.json", ApiDoc::openapi()))
         .layer(middleware::from_fn(print_request_body))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
@@ -1316,6 +1407,7 @@ async fn main() -> Result<()> {
     info!(
         "Совместим с OpenAI Chat Completions API (включая tool calling). Укажите кодинговому агенту base_url: http://{addr}/v1"
     );
+    info!("Swagger UI: http://{addr}/docs  |  OpenAPI JSON: http://{addr}/api-docs/openapi.json");
 
     let listener = tokio::net::TcpListener::bind(&addr)
         .await

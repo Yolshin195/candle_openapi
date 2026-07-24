@@ -38,6 +38,10 @@ rand = "0.8"
 reqwest = { version = "0.12", features = ["json"] }
 futures-util = "0.3"
 
+# --- OpenAPI документация + Swagger UI ---
+utoipa = { version = "5", features = ["preserve_order"] }
+utoipa-swagger-ui = { version = "9.0.2", features = ["axum", "vendored"] }
+
 [profile.release]
 lto = true
 opt-level = 3
