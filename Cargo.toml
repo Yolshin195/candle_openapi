@@ -2,6 +2,7 @@
 name = "candle_llm_server"
 version = "0.1.0"
 edition = "2024"
+default-run = "candle-openai-api"
 
 [[bin]]
 name = "candle-openai-api"

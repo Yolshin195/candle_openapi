@@ -1030,6 +1030,13 @@ async fn chat_completions_handler(
 
     let tools_active = req.tools_active();
     let prompt = build_prompt(&req.messages, req.tools.as_deref(), req.tool_choice.as_ref());
+    {
+        let (shown, truncated) = truncate_for_log(&prompt, 4096);
+        tracing::debug!(
+            "PROMPT -> MODEL{}:\n{shown}",
+            if truncated { " (обрезано)" } else { "" }
+        );
+    }
     let max_tokens = req.effective_max_tokens();
 
     let result = tokio::task::spawn_blocking({
@@ -1068,6 +1075,13 @@ async fn chat_completions_handler(
 
     match result {
         Ok(Ok((text, prompt_tokens, completion_tokens, reason))) => {
+            {
+                let (shown, truncated) = truncate_for_log(&text, 4096);
+                tracing::debug!(
+                    "MODEL RAW OUTPUT (finish={reason}){}:\n{shown}",
+                    if truncated { " (обрезано)" } else { "" }
+                );
+            }
             let (content, tool_calls) = if tools_active {
                 extract_tool_calls(&text)
             } else {
@@ -1138,6 +1152,13 @@ async fn stream_chat_completions(
 ) -> axum::response::Response {
     let tools_active = req.tools_active();
     let prompt = build_prompt(&req.messages, req.tools.as_deref(), req.tool_choice.as_ref());
+    {
+        let (shown, truncated) = truncate_for_log(&prompt, 4096);
+        tracing::debug!(
+            "PROMPT -> MODEL (stream){}:\n{shown}",
+            if truncated { " (обрезано)" } else { "" }
+        );
+    }
     let max_tokens = req.effective_max_tokens();
     let (tx, rx) =
         tokio::sync::mpsc::unbounded_channel::<Result<Event, std::convert::Infallible>>();
@@ -1250,6 +1271,14 @@ async fn stream_chat_completions(
         let guard = state.lock().unwrap();
         let gen_result = generate(&guard, &prompt, params, send_piece);
         drop(guard);
+
+        if let Ok((full_text, _, reason)) = &gen_result {
+            let (shown, truncated) = truncate_for_log(full_text, 4096);
+            tracing::debug!(
+                "MODEL RAW OUTPUT (stream, finish={reason}){}:\n{shown}",
+                if truncated { " (обрезано)" } else { "" }
+            );
+        }
 
         // Если тег tool_call так и не появился — досылаем то, что держали в буфере.
         if !in_tool_calls && !pending.is_empty() {
@@ -1437,6 +1466,21 @@ async fn print_request_and_response(req: Request<axum::body::Body>, next: Next) 
     Response::from_parts(parts, axum::body::Body::from(res_bytes))
 }
 
+/// Безопасно обрезает строку до max_len байт, не разрывая UTF-8 символ на
+/// границе, и сообщает, была ли строка обрезана. Используется везде, где в
+/// логи попадает текст произвольной длины (тела HTTP-сообщений, промпт,
+/// сырой вывод модели).
+fn truncate_for_log(text: &str, max_len: usize) -> (&str, bool) {
+    if text.len() <= max_len {
+        return (text, false);
+    }
+    let mut cut = max_len;
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    (&text[..cut], true)
+}
+
 /// Общий хелпер: красиво печатает JSON-тело (с отступами), режет слишком
 /// длинные тела и не падает на не-UTF8/не-JSON содержимом.
 fn log_body(label: &str, method: &str, uri: &str, bytes: &axum::body::Bytes, max_len: usize) {
@@ -1455,22 +1499,15 @@ fn log_body(label: &str, method: &str, uri: &str, bytes: &axum::body::Bytes, max
         .and_then(|v| serde_json::to_string_pretty(&v).ok())
         .unwrap_or_else(|| text.to_string());
 
-    if pretty.len() > max_len {
-        // Байтовый индекс max_len может оказаться внутри многобайтового
-        // символа (кириллица, эмодзи и т.п.) — двигаемся назад до ближайшей
-        // валидной границы символа, чтобы срез не паниковал.
-        let mut cut = max_len;
-        while cut > 0 && !pretty.is_char_boundary(cut) {
-            cut -= 1;
-        }
+    let (shown, truncated) = truncate_for_log(&pretty, max_len);
+    if truncated {
         tracing::debug!(
-            "{label} [{method} {uri}] (обрезано, {} из {} байт):\n{}...",
-            cut,
-            pretty.len(),
-            &pretty[..cut]
+            "{label} [{method} {uri}] (обрезано, {} из {} байт):\n{shown}...",
+            shown.len(),
+            pretty.len()
         );
     } else {
-        tracing::debug!("{label} [{method} {uri}]:\n{pretty}");
+        tracing::debug!("{label} [{method} {uri}]:\n{shown}");
     }
 }
 
