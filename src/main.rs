@@ -8,13 +8,24 @@
 //!   2. Загружает модель в память через candle-transformers (бэкенд Metal
 //!      для Apple Silicon, либо CPU, если Metal недоступен).
 //!   3. Поднимает HTTP-сервер на axum, который реализует подмножество
-//!      OpenAI Chat Completions API:
-//!         POST /v1/chat/completions   (с поддержкой "stream": true/false)
+//!      OpenAI Chat Completions API, включая **tool / function calling**:
+//!         POST /v1/chat/completions   (с поддержкой "stream": true/false,
+//!                                      "tools", "tool_choice",
+//!                                      сообщений роли "tool" и
+//!                                      assistant-сообщений с "tool_calls")
 //!         GET  /v1/models
 //!         GET  /health
-//!      Этот формат понимают практически все кодинговые агенты (Continue,
-//!      Cursor-подобные клиенты, агенты на базе openai-python SDK и т.п.),
-//!      достаточно указать им base_url = http://127.0.0.1:8080/v1
+//!      Этот формат понимают практически все кодинговые агенты и
+//!      мульти-агентные фреймворки (Continue, OpenAI Agents SDK, AutoGen,
+//!      CrewAI, LangGraph и т.п. на базе openai-python SDK) — достаточно
+//!      указать им base_url = http://127.0.0.1:8080/v1
+//!
+//! Tool calling реализован через нативный chat-template Qwen2.5 (Hermes-
+//! style function calling): определения функций сериализуются в system-
+//! промпт внутри <tools>...</tools>, а модель отвечает блоками
+//! <tool_call>{"name": ..., "arguments": {...}}</tool_call>, которые сервер
+//! парсит и конвертирует в OpenAI-совместимый формат `tool_calls`
+//! (в том числе инкрементально в SSE-стриме).
 //!
 //! Запуск:
 //!   cargo run --release --features metal
@@ -104,48 +115,26 @@ struct Args {
 // OpenAI-совместимые типы запроса / ответа
 // ============================================================================
 
-#[derive(Debug, Deserialize, Clone)]
-struct ChatMessage {
-    role: String,
-    #[serde(deserialize_with = "deserialize_content")]
-    content: String,
-}
-
-// Вспомогательная функция для десериализации
-fn deserialize_content<'de, D>(deserializer: D) -> Result<String, D::Error>
+/// Универсальный десериализатор для поля "content".
+/// Поддерживает: null, строку, массив строк/объектов вида
+/// {"type": "text", "text": "..."} (multi-part content, как у OpenAI Vision /
+/// Responses API), а также значение по умолчанию, если поле отсутствует
+/// (актуально для assistant-сообщений, которые содержат только tool_calls).
+fn deserialize_content_opt<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    use serde::de::{self, Visitor};
-    use serde_json::Value;
-    use std::fmt;
-
-    struct ContentVisitor;
-
-    impl<'de> Visitor<'de> for ContentVisitor {
-        type Value = String;
-
-        fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-            formatter.write_str("a string, a list of strings, or a list of objects like {'type': 'text', 'text': '...'}")
-        }
-
-        // Если пришла просто строка
-        fn visit_str<E>(self, value: &str) -> Result<String, E> {
-            Ok(value.to_owned())
-        }
-
-        // Если пришел массив (список)
-        fn visit_seq<A>(self, mut seq: A) -> Result<String, A::Error>
-        where
-            A: serde::de::SeqAccess<'de>,
-        {
+    use serde::de::Deserialize as _;
+    let opt: Option<serde_json::Value> = Option::deserialize(deserializer)?;
+    Ok(match opt {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => Some(s),
+        Some(serde_json::Value::Array(arr)) => {
             let mut result = String::new();
-            while let Some(value) = seq.next_element::<Value>()? {
-                if let Some(s) = value.as_str() {
-                    // Если элемент — строка
+            for item in arr {
+                if let Some(s) = item.as_str() {
                     result.push_str(s);
-                } else if let Some(obj) = value.as_object() {
-                    // Если элемент — объект, ищем поля "text" или "content"
+                } else if let Some(obj) = item.as_object() {
                     if let Some(text) = obj.get("text").and_then(|v| v.as_str()) {
                         result.push_str(text);
                     } else if let Some(text) = obj.get("content").and_then(|v| v.as_str()) {
@@ -153,11 +142,86 @@ where
                     }
                 }
             }
-            Ok(result)
+            Some(result)
         }
-    }
+        Some(other) => Some(other.to_string()),
+    })
+}
 
-    deserializer.deserialize_any(ContentVisitor)
+#[derive(Debug, Deserialize, Clone)]
+struct ChatMessage {
+    role: String,
+    #[serde(default, deserialize_with = "deserialize_content_opt")]
+    content: Option<String>,
+    /// Заполняется, когда это assistant-сообщение из истории диалога,
+    /// содержащее один или несколько вызовов инструментов.
+    #[serde(default)]
+    tool_calls: Option<Vec<ToolCall>>,
+    /// Для role = "tool": id вызова, на который отвечает это сообщение.
+    /// Принимается для совместимости со схемой OpenAI; сопоставление с
+    /// вызовом в промпте делается по порядку сообщений, а не по id.
+    #[serde(default)]
+    #[allow(dead_code)]
+    tool_call_id: Option<String>,
+    /// Для role = "tool" / "function" (legacy): имя вызванной функции.
+    #[serde(default)]
+    #[allow(dead_code)]
+    name: Option<String>,
+}
+
+// --- Tool / function calling: определения инструментов во входном запросе ---
+
+#[derive(Debug, Deserialize, Clone)]
+struct FunctionDef {
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    parameters: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+struct ToolDef {
+    #[serde(rename = "type")]
+    #[allow(dead_code)]
+    tool_type: String, // "function"
+    function: FunctionDef,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+struct ToolChoiceFunctionRef {
+    name: String,
+}
+
+/// tool_choice может быть строкой ("none" | "auto" | "required")
+/// либо объектом {"type": "function", "function": {"name": "..."}}
+#[derive(Debug, Deserialize, Clone)]
+#[serde(untagged)]
+enum ToolChoice {
+    Mode(String),
+    Specific {
+        #[serde(rename = "type")]
+        #[allow(dead_code)]
+        choice_type: String,
+        function: ToolChoiceFunctionRef,
+    },
+}
+
+// --- Tool calls: используются и во входных сообщениях (история), и в ответах ---
+
+#[derive(Debug, Deserialize, Serialize, Clone)]
+struct ToolCallFunctionOut {
+    name: String,
+    /// По спецификации OpenAI это JSON, закодированный как строка.
+    arguments: String,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone)]
+struct ToolCall {
+    id: String,
+    #[serde(rename = "type")]
+    call_type: String, // "function"
+    function: ToolCallFunctionOut,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -171,12 +235,54 @@ struct ChatCompletionRequest {
     top_p: Option<f64>,
     #[serde(default)]
     max_tokens: Option<usize>,
+    /// Современный алиас max_tokens из Chat Completions API.
+    #[serde(default)]
+    max_completion_tokens: Option<usize>,
     #[serde(default)]
     stream: bool,
     #[serde(default)]
     stop: Option<Vec<String>>,
     #[serde(default)]
     seed: Option<u64>,
+    #[serde(default)]
+    tools: Option<Vec<ToolDef>>,
+    #[serde(default)]
+    tool_choice: Option<ToolChoice>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    parallel_tool_calls: Option<bool>,
+    // Принимаются, но пока не влияют на генерацию — чтобы клиенты,
+    // которые их присылают (агентные SDK), не падали на 400.
+    #[serde(default)]
+    #[allow(dead_code)]
+    response_format: Option<serde_json::Value>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    presence_penalty: Option<f64>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    frequency_penalty: Option<f64>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    n: Option<u32>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    user: Option<String>,
+}
+
+impl ChatCompletionRequest {
+    fn effective_max_tokens(&self) -> usize {
+        self.max_completion_tokens
+            .or(self.max_tokens)
+            .unwrap_or(2048)
+    }
+
+    /// Инструменты активны, если они переданы, непусты и tool_choice != "none".
+    fn tools_active(&self) -> bool {
+        let has_tools = self.tools.as_ref().map(|t| !t.is_empty()).unwrap_or(false);
+        let disabled = matches!(&self.tool_choice, Some(ToolChoice::Mode(m)) if m == "none");
+        has_tools && !disabled
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -187,6 +293,7 @@ struct ChatCompletionResponse {
     model: String,
     choices: Vec<ChatChoice>,
     usage: Usage,
+    system_fingerprint: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -200,7 +307,11 @@ struct ChatChoice {
 #[derive(Debug, Serialize)]
 struct ChatMessageOut {
     role: String,
-    content: String,
+    /// OpenAI всегда включает ключ "content" (строка либо null), даже когда
+    /// ответ — это чистый tool_call, поэтому здесь нет skip_serializing_if.
+    content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_calls: Option<Vec<ToolCall>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -252,12 +363,27 @@ struct ChunkChoice {
     finish_reason: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Default)]
 struct ChunkDelta {
     #[serde(skip_serializing_if = "Option::is_none")]
     role: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_calls: Option<Vec<ToolCallDelta>>,
+}
+
+/// Дельта вызова инструмента в стриме. Индекс позволяет клиенту собрать
+/// несколько параллельных tool_calls, даже если аргументы каждого из них
+/// отправлены одним куском (что допустимо спецификацией — клиенты обязаны
+/// накапливать по индексу, а не полагаться на посимвольный стриминг).
+#[derive(Debug, Serialize)]
+struct ToolCallDelta {
+    index: u32,
+    id: String,
+    #[serde(rename = "type")]
+    call_type: String,
+    function: ToolCallFunctionOut,
 }
 
 // ============================================================================
@@ -421,20 +547,220 @@ fn load_model(args: &Args) -> Result<ModelState> {
 }
 
 // ============================================================================
-// Промпт-шаблон Qwen2.5 (ChatML)
+// Промпт-шаблон Qwen2.5 (ChatML) + tool calling (Hermes-style)
 // ============================================================================
 
-fn build_prompt(messages: &[ChatMessage]) -> String {
+/// Сериализует список инструментов в блок <tools>...</tools>, который Qwen2.5
+/// ожидает видеть в system-сообщении (повторяет официальный jinja chat
+/// template модели для function calling).
+fn build_tools_block(tools: &[ToolDef]) -> String {
+    let mut s = String::new();
+    s.push_str(
+        "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n\
+         You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+    );
+    for t in tools {
+        let value = serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": t.function.name,
+                "description": t.function.description.clone().unwrap_or_default(),
+                "parameters": t.function.parameters.clone().unwrap_or_else(
+                    || serde_json::json!({"type": "object", "properties": {}})
+                ),
+            }
+        });
+        s.push_str(&value.to_string());
+        s.push('\n');
+    }
+    s.push_str(
+        "</tools>\n\nFor each function call, return a json object with function name and \
+         arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n\
+         {\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>",
+    );
+    s
+}
+
+/// Дополнительная инструкция, если tool_choice форсирует конкретный вызов
+/// или требует хотя бы одного вызова инструмента.
+fn tool_choice_instruction(tool_choice: Option<&ToolChoice>) -> Option<String> {
+    match tool_choice {
+        Some(ToolChoice::Mode(m)) if m == "required" => Some(
+            "\n\nYou must call at least one of the available functions to answer the user's request."
+                .to_string(),
+        ),
+        Some(ToolChoice::Specific { function, .. }) => Some(format!(
+            "\n\nYou must call the function \"{}\" to answer this request.",
+            function.name
+        )),
+        _ => None,
+    }
+}
+
+fn build_prompt(
+    messages: &[ChatMessage],
+    tools: Option<&[ToolDef]>,
+    tool_choice: Option<&ToolChoice>,
+) -> String {
+    let tool_choice_disabled = matches!(tool_choice, Some(ToolChoice::Mode(m)) if m == "none");
+    let active_tools = tools.filter(|t| !t.is_empty() && !tool_choice_disabled);
+    let choice_hint = tool_choice_instruction(tool_choice);
+
     let mut prompt = String::new();
     let has_system = messages.iter().any(|m| m.role == "system");
+
     if !has_system {
-        prompt.push_str("<|im_start|>system\nYou are a helpful coding assistant.<|im_end|>\n");
+        let mut sys = String::from("You are a helpful coding assistant.");
+        if let Some(tools) = active_tools {
+            sys.push_str(&build_tools_block(tools));
+        }
+        if let Some(extra) = &choice_hint {
+            sys.push_str(extra);
+        }
+        prompt.push_str(&format!("<|im_start|>system\n{sys}<|im_end|>\n"));
     }
+
     for m in messages {
-        prompt.push_str(&format!("<|im_start|>{}\n{}<|im_end|>\n", m.role, m.content));
+        match m.role.as_str() {
+            "system" => {
+                let mut content = m.content.clone().unwrap_or_default();
+                if let Some(tools) = active_tools {
+                    content.push_str(&build_tools_block(tools));
+                }
+                if let Some(extra) = &choice_hint {
+                    content.push_str(extra);
+                }
+                prompt.push_str(&format!("<|im_start|>system\n{content}<|im_end|>\n"));
+            }
+            "tool" | "function" => {
+                // Результат выполнения инструмента. Qwen ожидает его как
+                // сообщение пользователя, обёрнутое в <tool_response>.
+                let content = m.content.clone().unwrap_or_default();
+                prompt.push_str(&format!(
+                    "<|im_start|>user\n<tool_response>\n{content}\n</tool_response><|im_end|>\n"
+                ));
+            }
+            "assistant" => {
+                if let Some(calls) = &m.tool_calls {
+                    let mut body = String::new();
+                    if let Some(text) = &m.content {
+                        if !text.trim().is_empty() {
+                            body.push_str(text.trim());
+                            body.push('\n');
+                        }
+                    }
+                    for call in calls {
+                        let args_val: serde_json::Value =
+                            serde_json::from_str(&call.function.arguments).unwrap_or_else(|_| {
+                                serde_json::Value::String(call.function.arguments.clone())
+                            });
+                        let obj = serde_json::json!({
+                            "name": call.function.name,
+                            "arguments": args_val,
+                        });
+                        body.push_str("<tool_call>\n");
+                        body.push_str(&obj.to_string());
+                        body.push_str("\n</tool_call>\n");
+                    }
+                    prompt.push_str(&format!(
+                        "<|im_start|>assistant\n{}<|im_end|>\n",
+                        body.trim_end()
+                    ));
+                } else {
+                    let content = m.content.clone().unwrap_or_default();
+                    prompt.push_str(&format!("<|im_start|>assistant\n{content}<|im_end|>\n"));
+                }
+            }
+            role => {
+                let content = m.content.clone().unwrap_or_default();
+                prompt.push_str(&format!("<|im_start|>{role}\n{content}<|im_end|>\n"));
+            }
+        }
     }
     prompt.push_str("<|im_start|>assistant\n");
     prompt
+}
+
+// ============================================================================
+// Парсинг <tool_call> блоков из вывода модели
+// ============================================================================
+
+/// Разбирает сырой текст, сгенерированный моделью, на обычный текстовый
+/// контент и список распознанных вызовов инструментов. Поддерживает
+/// несколько последовательных <tool_call> блоков (parallel tool calls).
+fn extract_tool_calls(text: &str) -> (Option<String>, Vec<ToolCall>) {
+    const OPEN: &str = "<tool_call>";
+    const CLOSE: &str = "</tool_call>";
+
+    if !text.contains(OPEN) {
+        let trimmed = text.trim();
+        return (
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            },
+            Vec::new(),
+        );
+    }
+
+    let mut calls = Vec::new();
+    let mut leftover_text = String::new();
+    let mut rest = text;
+
+    loop {
+        match rest.find(OPEN) {
+            Some(start) => {
+                leftover_text.push_str(&rest[..start]);
+                let after_open = &rest[start + OPEN.len()..];
+                match after_open.find(CLOSE) {
+                    Some(end) => {
+                        let body = after_open[..end].trim();
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(body) {
+                            let name = val
+                                .get("name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default()
+                                .to_string();
+                            let args = val.get("arguments").cloned().unwrap_or(serde_json::json!({}));
+                            let arguments = args.to_string();
+                            calls.push(ToolCall {
+                                id: format!("call_{}", uuid::Uuid::new_v4().simple()),
+                                call_type: "function".to_string(),
+                                function: ToolCallFunctionOut { name, arguments },
+                            });
+                        } else {
+                            warn!("не удалось распарсить тело tool_call как JSON: {body}");
+                        }
+                        rest = &after_open[end + CLOSE.len()..];
+                    }
+                    None => {
+                        // Незакрытый тег (модель оборвалась на генерации) —
+                        // остаток считаем обычным текстом и завершаем разбор.
+                        leftover_text.push_str(OPEN);
+                        leftover_text.push_str(after_open);
+                        rest = "";
+                        break;
+                    }
+                }
+            }
+            None => {
+                leftover_text.push_str(rest);
+                break;
+            }
+        }
+        if rest.is_empty() {
+            break;
+        }
+    }
+
+    let trimmed = leftover_text.trim();
+    let content = if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    };
+    (content, calls)
 }
 
 // ============================================================================
@@ -633,17 +959,18 @@ async fn chat_completions_handler(
         return stream_chat_completions(state, req, model_label).await;
     }
 
-    let prompt = build_prompt(&req.messages);
+    let tools_active = req.tools_active();
+    let prompt = build_prompt(&req.messages, req.tools.as_deref(), req.tool_choice.as_ref());
+    let max_tokens = req.effective_max_tokens();
 
     let result = tokio::task::spawn_blocking({
         let state = state.clone();
         move || {
             // Берём guard только чтобы прочитать настройки — generate не держит guard
-            let (temperature, default_temp, top_p, max_tokens, seed, stop, prompt_len_tokens) = {
+            let (temperature, top_p, seed, stop, prompt_len_tokens) = {
                 let guard = state.lock().unwrap();
                 let temperature = req.temperature.unwrap_or(guard.default_temperature);
                 let top_p = req.top_p;
-                let max_tokens = req.max_tokens.unwrap_or(2048);
                 let seed = req.seed.unwrap_or_else(rand_seed);
                 let stop = req.stop.clone().unwrap_or_default();
                 let prompt_len_tokens = guard
@@ -651,9 +978,8 @@ async fn chat_completions_handler(
                     .encode(prompt.as_str(), true)
                     .map(|e| e.get_ids().len())
                     .unwrap_or(0);
-                (temperature, guard.default_temperature, top_p, max_tokens, seed, stop, prompt_len_tokens)
+                (temperature, top_p, seed, stop, prompt_len_tokens)
             };
-            let _ = default_temp; // подавляем предупреждение
 
             let params = GenerationParams {
                 temperature,
@@ -672,7 +998,23 @@ async fn chat_completions_handler(
     .await;
 
     match result {
-        Ok(Ok((text, prompt_tokens, completion_tokens, finish_reason))) => {
+        Ok(Ok((text, prompt_tokens, completion_tokens, reason))) => {
+            let (content, tool_calls) = if tools_active {
+                extract_tool_calls(&text)
+            } else {
+                let trimmed = text.trim();
+                (
+                    if trimmed.is_empty() { None } else { Some(trimmed.to_string()) },
+                    Vec::new(),
+                )
+            };
+
+            let (finish_reason, tool_calls_opt) = if !tool_calls.is_empty() {
+                ("tool_calls".to_string(), Some(tool_calls))
+            } else {
+                (reason.to_string(), None)
+            };
+
             let response = ChatCompletionResponse {
                 id: format!("chatcmpl-{}", uuid::Uuid::new_v4()),
                 object: "chat.completion",
@@ -682,15 +1024,17 @@ async fn chat_completions_handler(
                     index: 0,
                     message: ChatMessageOut {
                         role: "assistant".to_string(),
-                        content: text,
+                        content,
+                        tool_calls: tool_calls_opt,
                     },
-                    finish_reason: finish_reason.to_string(),
+                    finish_reason,
                 }],
                 usage: Usage {
                     prompt_tokens,
                     completion_tokens,
                     total_tokens: prompt_tokens + completion_tokens,
                 },
+                system_fingerprint: "ghost-llm-server".to_string(),
             };
             Json(response).into_response()
         }
@@ -711,13 +1055,21 @@ async fn chat_completions_handler(
     }
 }
 
-/// Стримящийся путь: SSE-чанки в формате OpenAI.
+/// Стримящийся путь: SSE-чанки в формате OpenAI, с инкрементальной
+/// поддержкой tool_calls. Текст стримится по частям как обычно; как только
+/// в потоке появляется открывающий тег <tool_call>, дальнейшая генерация
+/// буферизуется и по завершении конвертируется в один или несколько
+/// tool_calls-дельт (стандартная практика: клиенты обязаны накапливать
+/// tool_calls по полю index, а не полагаться на посимвольный стриминг
+/// аргументов).
 async fn stream_chat_completions(
     state: SharedState,
     req: ChatCompletionRequest,
     model_label: String,
 ) -> axum::response::Response {
-    let prompt = build_prompt(&req.messages);
+    let tools_active = req.tools_active();
+    let prompt = build_prompt(&req.messages, req.tools.as_deref(), req.tool_choice.as_ref());
+    let max_tokens = req.effective_max_tokens();
     let (tx, rx) =
         tokio::sync::mpsc::unbounded_channel::<Result<Event, std::convert::Infallible>>();
 
@@ -726,13 +1078,12 @@ async fn stream_chat_completions(
     let id_for_task = completion_id.clone();
 
     tokio::task::spawn_blocking(move || {
-        let (temperature, top_p, max_tokens, seed, stop) = {
+        let (temperature, top_p, seed, stop) = {
             let guard = state.lock().unwrap();
             let temperature = req.temperature.unwrap_or(guard.default_temperature);
             (
                 temperature,
                 req.top_p,
-                req.max_tokens.unwrap_or(2048),
                 req.seed.unwrap_or_else(rand_seed),
                 req.stop.clone().unwrap_or_default(),
             )
@@ -756,7 +1107,7 @@ async fn stream_chat_completions(
                 index: 0,
                 delta: ChunkDelta {
                     role: Some("assistant".to_string()),
-                    content: None,
+                    ..Default::default()
                 },
                 finish_reason: None,
             }],
@@ -765,7 +1116,10 @@ async fn stream_chat_completions(
             let _ = tx.send(Ok(Event::default().data(json)));
         }
 
-        let send_piece = |piece: &str| {
+        let send_content_delta = |piece: &str| {
+            if piece.is_empty() {
+                return;
+            }
             let chunk = ChatCompletionChunk {
                 id: id_for_task.clone(),
                 object: "chat.completion.chunk",
@@ -774,8 +1128,8 @@ async fn stream_chat_completions(
                 choices: vec![ChunkChoice {
                     index: 0,
                     delta: ChunkDelta {
-                        role: None,
                         content: Some(piece.to_string()),
+                        ..Default::default()
                     },
                     finish_reason: None,
                 }],
@@ -785,16 +1139,102 @@ async fn stream_chat_completions(
             }
         };
 
-        let guard = state.lock().unwrap();
-        let gen_result = generate(&guard, &prompt, params, send_piece);
+        // Буфер для обнаружения тега <tool_call>, который может прийти
+        // разбитым на несколько токенов.
+        let mut pending = String::new();
+        let mut in_tool_calls = false;
+        const OPEN_TAG: &str = "<tool_call>";
 
-        let finish_reason = match gen_result {
-            Ok((_, _, reason)) => reason,
-            Err(e) => {
-                warn!("Ошибка генерации (stream): {e:#}");
-                "stop"
+        let send_piece = |piece: &str| {
+            if !tools_active {
+                send_content_delta(piece);
+                return;
+            }
+            if in_tool_calls {
+                // Уже переключились в режим накопления tool_call — весь
+                // дальнейший вывод разбирается из full_text по завершении.
+                return;
+            }
+            pending.push_str(piece);
+            if let Some(idx) = pending.find(OPEN_TAG) {
+                if idx > 0 {
+                    let head: String = pending.drain(..idx).collect();
+                    send_content_delta(&head);
+                }
+                in_tool_calls = true;
+                pending.clear();
+                return;
+            }
+            // Держим в буфере ровно столько символов, сколько нужно, чтобы
+            // не проглотить начало тега, разбитое на границе токенов.
+            let keep = OPEN_TAG.len() - 1;
+            if pending.len() > keep {
+                let mut cut = pending.len() - keep;
+                while cut > 0 && !pending.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                let flush: String = pending.drain(..cut).collect();
+                send_content_delta(&flush);
             }
         };
+
+        let guard = state.lock().unwrap();
+        let gen_result = generate(&guard, &prompt, params, send_piece);
+        drop(guard);
+
+        // Если тег tool_call так и не появился — досылаем то, что держали в буфере.
+        if !in_tool_calls && !pending.is_empty() {
+            send_content_delta(&pending);
+        }
+
+        let (finish_reason, tool_calls) = match &gen_result {
+            Ok((full_text, _, reason)) => {
+                if tools_active {
+                    let (_, calls) = extract_tool_calls(full_text);
+                    if !calls.is_empty() {
+                        ("tool_calls", calls)
+                    } else {
+                        (*reason, Vec::new())
+                    }
+                } else {
+                    (*reason, Vec::new())
+                }
+            }
+            Err(e) => {
+                warn!("Ошибка генерации (stream): {e:#}");
+                ("stop", Vec::new())
+            }
+        };
+
+        if !tool_calls.is_empty() {
+            let deltas: Vec<ToolCallDelta> = tool_calls
+                .into_iter()
+                .enumerate()
+                .map(|(i, call)| ToolCallDelta {
+                    index: i as u32,
+                    id: call.id,
+                    call_type: call.call_type,
+                    function: call.function,
+                })
+                .collect();
+            let chunk = ChatCompletionChunk {
+                id: id_for_task.clone(),
+                object: "chat.completion.chunk",
+                created: unix_now(),
+                model: model_for_task.clone(),
+                choices: vec![ChunkChoice {
+                    index: 0,
+                    delta: ChunkDelta {
+                        tool_calls: Some(deltas),
+                        ..Default::default()
+                    },
+                    finish_reason: None,
+                }],
+            };
+            if let Ok(json) = serde_json::to_string(&chunk) {
+                let _ = tx.send(Ok(Event::default().data(json)));
+            }
+        }
 
         let final_chunk = ChatCompletionChunk {
             id: id_for_task.clone(),
@@ -803,10 +1243,7 @@ async fn stream_chat_completions(
             model: model_for_task.clone(),
             choices: vec![ChunkChoice {
                 index: 0,
-                delta: ChunkDelta {
-                    role: None,
-                    content: None,
-                },
+                delta: ChunkDelta::default(),
                 finish_reason: Some(finish_reason.to_string()),
             }],
         };
@@ -829,18 +1266,17 @@ async fn stream_chat_completions(
 // main
 // ============================================================================
 
-use axum::{body::Bytes, http::Request, middleware::{self, Next}, response::Response};
-use std::io::Read;
+use axum::{http::Request, middleware::{self, Next}, response::Response};
 
 async fn print_request_body(req: Request<axum::body::Body>, next: Next) -> Response {
     let (parts, body) = req.into_parts();
-    
+
     // Считываем тело
     let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
-    
+
     // Логируем тело
     if let Ok(json_str) = String::from_utf8(bytes.to_vec()) {
-        tracing::info!("DEBUG REQUEST BODY: {}", json_str);
+        tracing::debug!("DEBUG REQUEST BODY: {}", json_str);
     }
 
     // Собираем запрос обратно, чтобы передать дальше
@@ -878,7 +1314,7 @@ async fn main() -> Result<()> {
     let addr = format!("{host}:{port}");
     info!("Сервер запущен на http://{addr}");
     info!(
-        "Совместим с OpenAI API. Укажите кодинговому агенту base_url: http://{addr}/v1"
+        "Совместим с OpenAI Chat Completions API (включая tool calling). Укажите кодинговому агенту base_url: http://{addr}/v1"
     );
 
     let listener = tokio::net::TcpListener::bind(&addr)
