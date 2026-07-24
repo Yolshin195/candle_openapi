@@ -55,6 +55,7 @@ use axum::{
     routing::{get, post},
     Router,
 };
+use axum::{http::Request, middleware::{self, Next}, response::Response};
 use candle_core::quantized::gguf_file;
 use candle_core::{Device, Tensor};
 use candle_transformers::generation::{LogitsProcessor, Sampling};
@@ -1379,38 +1380,103 @@ async fn stream_chat_completions(
 struct ApiDoc;
 
 // ============================================================================
-// main
+// middleware: print_request_and_response
 // ============================================================================
-
-use axum::{http::Request, middleware::{self, Next}, response::Response};
-
 async fn print_request_and_response(req: Request<axum::body::Body>, next: Next) -> Response {
+    // Если debug-уровень трейсинга выключен — вообще не трогаем тела запроса
+    // и ответа, просто прокидываем запрос дальше без лишней работы.
+    if !tracing::enabled!(tracing::Level::DEBUG) {
+        return next.run(req).await;
+    }
+
+    const MAX_LOG_BODY: usize = 4096;
+
+    let method = req.method().clone();
+    let uri = req.uri().clone();
+
     // --- 1. ЛОГИРОВАНИЕ ЗАПРОСА ---
     let (parts, body) = req.into_parts();
-    
     let req_bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap_or_default();
-    
-    if let Ok(json_str) = String::from_utf8(req_bytes.to_vec()) {
-        tracing::debug!("DEBUG REQUEST BODY: {}", json_str);
-    }
-    
-    // Восстанавливаем запрос и передаем его дальше по цепочке
+    log_body("REQUEST", &method.to_string(), &uri.to_string(), &req_bytes, MAX_LOG_BODY);
+
     let req = Request::from_parts(parts, axum::body::Body::from(req_bytes));
     let res = next.run(req).await;
 
     // --- 2. ЛОГИРОВАНИЕ ОТВЕТА ---
-    let (parts, body) = res.into_parts();
-    
-    let res_bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap_or_default();
-    
-    if let Ok(json_str) = String::from_utf8(res_bytes.to_vec()) {
-        tracing::debug!("DEBUG RESPONSE BODY: {}", json_str);
+    // Стриминговые ответы (SSE) НЕ буферизуем — иначе клиент перестанет
+    // получать чанки в реальном времени. Просто помечаем в логе, что это
+    // стрим, и отдаём тело как есть, без чтения в память.
+    let is_stream = res
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|ct| ct.starts_with("text/event-stream"))
+        .unwrap_or(false);
+
+    if is_stream {
+        tracing::debug!(
+            "RESPONSE [{} {}] -> {} (text/event-stream, тело не логируется построчно чтобы не ломать стриминг)",
+            method,
+            uri,
+            res.status()
+        );
+        return res;
     }
 
-    // Восстанавливаем ответ, чтобы отправить его клиенту
+    let status = res.status();
+    let (parts, body) = res.into_parts();
+    let res_bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap_or_default();
+    log_body(
+        &format!("RESPONSE [{status}]"),
+        &method.to_string(),
+        &uri.to_string(),
+        &res_bytes,
+        MAX_LOG_BODY,
+    );
+
     Response::from_parts(parts, axum::body::Body::from(res_bytes))
 }
 
+/// Общий хелпер: красиво печатает JSON-тело (с отступами), режет слишком
+/// длинные тела и не падает на не-UTF8/не-JSON содержимом.
+fn log_body(label: &str, method: &str, uri: &str, bytes: &axum::body::Bytes, max_len: usize) {
+    if bytes.is_empty() {
+        tracing::debug!("{label} [{method} {uri}]: <пусто>");
+        return;
+    }
+
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        tracing::debug!("{label} [{method} {uri}]: <бинарные данные, {} байт>", bytes.len());
+        return;
+    };
+
+    let pretty = serde_json::from_str::<serde_json::Value>(text)
+        .ok()
+        .and_then(|v| serde_json::to_string_pretty(&v).ok())
+        .unwrap_or_else(|| text.to_string());
+
+    if pretty.len() > max_len {
+        // Байтовый индекс max_len может оказаться внутри многобайтового
+        // символа (кириллица, эмодзи и т.п.) — двигаемся назад до ближайшей
+        // валидной границы символа, чтобы срез не паниковал.
+        let mut cut = max_len;
+        while cut > 0 && !pretty.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        tracing::debug!(
+            "{label} [{method} {uri}] (обрезано, {} из {} байт):\n{}...",
+            cut,
+            pretty.len(),
+            &pretty[..cut]
+        );
+    } else {
+        tracing::debug!("{label} [{method} {uri}]:\n{pretty}");
+    }
+}
+
+// ============================================================================
+// main
+// ============================================================================
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
