@@ -776,7 +776,6 @@ fn extract_tool_calls(text: &str) -> (Option<String>, Vec<ToolCall>) {
                         // остаток считаем обычным текстом и завершаем разбор.
                         leftover_text.push_str(OPEN);
                         leftover_text.push_str(after_open);
-                        rest = "";
                         break;
                     }
                 }
@@ -871,7 +870,7 @@ fn generate(
     let mut next_token = logits_processor.sample(&logits)?;
     let mut generated_count = 0usize;
     let mut full_text = String::new();
-    let mut finish_reason: &'static str = "length";
+    let finish_reason: &'static str;
 
     let max_new = params.max_tokens.max(1);
     let remaining_ctx = state.context_size.saturating_sub(prompt_tokens.len());
@@ -1385,20 +1384,31 @@ struct ApiDoc;
 
 use axum::{http::Request, middleware::{self, Next}, response::Response};
 
-async fn print_request_body(req: Request<axum::body::Body>, next: Next) -> Response {
+async fn print_request_and_response(req: Request<axum::body::Body>, next: Next) -> Response {
+    // --- 1. ЛОГИРОВАНИЕ ЗАПРОСА ---
     let (parts, body) = req.into_parts();
-
-    // Считываем тело
-    let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
-
-    // Логируем тело
-    if let Ok(json_str) = String::from_utf8(bytes.to_vec()) {
+    
+    let req_bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap_or_default();
+    
+    if let Ok(json_str) = String::from_utf8(req_bytes.to_vec()) {
         tracing::debug!("DEBUG REQUEST BODY: {}", json_str);
     }
+    
+    // Восстанавливаем запрос и передаем его дальше по цепочке
+    let req = Request::from_parts(parts, axum::body::Body::from(req_bytes));
+    let res = next.run(req).await;
 
-    // Собираем запрос обратно, чтобы передать дальше
-    let req = Request::from_parts(parts, axum::body::Body::from(bytes));
-    next.run(req).await
+    // --- 2. ЛОГИРОВАНИЕ ОТВЕТА ---
+    let (parts, body) = res.into_parts();
+    
+    let res_bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap_or_default();
+    
+    if let Ok(json_str) = String::from_utf8(res_bytes.to_vec()) {
+        tracing::debug!("DEBUG RESPONSE BODY: {}", json_str);
+    }
+
+    // Восстанавливаем ответ, чтобы отправить его клиенту
+    Response::from_parts(parts, axum::body::Body::from(res_bytes))
 }
 
 #[tokio::main]
@@ -1406,7 +1416,7 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("debug")),
         )
         .init();
 
@@ -1424,7 +1434,7 @@ async fn main() -> Result<()> {
         .route("/v1/models", get(models_handler))
         .route("/v1/chat/completions", post(chat_completions_handler))
         .merge(SwaggerUi::new("/docs").url("/api-docs/openapi.json", ApiDoc::openapi()))
-        .layer(middleware::from_fn(print_request_body))
+        .layer(middleware::from_fn(print_request_and_response))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
         .with_state(shared);
